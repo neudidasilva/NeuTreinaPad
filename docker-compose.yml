@@ -1,0 +1,197 @@
+# NEU TreinaPad - Docker Compose
+# Orquestração completa do sistema conforme ChatGPT
+
+version: '3.8'
+
+services:
+  # Backend Flask
+  backend:
+    build:
+      context: ./football_manager_backend
+      dockerfile: Dockerfile
+    container_name: neutreinapad-backend
+    restart: unless-stopped
+    environment:
+      # Configurações de ambiente
+      - NEU_ENVIRONMENT=production
+      - NEU_DEBUG=false
+      - NEU_HOST=0.0.0.0
+      - NEU_PORT=5001
+      
+      # Segurança
+      - NEU_SECRET_KEY=${NEU_SECRET_KEY:-your-super-secret-key-change-in-production}
+      - NEU_JWT_SECRET_KEY=${NEU_JWT_SECRET_KEY:-your-jwt-secret-key-change-in-production}
+      - NEU_CORS_ORIGINS=*
+      
+      # Banco de dados
+      - NEU_DATABASE_URL=sqlite:///data/neutreinapad.db
+      
+      # Rate limiting
+      - NEU_RATE_LIMIT_DEFAULT=1000 per hour
+      
+      # Observabilidade
+      - NEU_LOG_LEVEL=INFO
+      - NEU_LOG_FORMAT=json
+      - NEU_METRICS_ENABLED=true
+    volumes:
+      - backend_data:/app/data
+      - backend_uploads:/app/uploads
+      - backend_logs:/app/logs
+    networks:
+      - neutreinapad_network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5001/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    depends_on:
+      - redis
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.backend.rule=Host(`api.neutreinapad.local`)"
+      - "traefik.http.services.backend.loadbalancer.server.port=5001"
+
+  # Frontend React com Nginx
+  frontend:
+    build:
+      context: ./football_manager_frontend
+      dockerfile: Dockerfile
+    container_name: neutreinapad-frontend
+    restart: unless-stopped
+    environment:
+      - NODE_ENV=production
+      - NGINX_WORKER_PROCESSES=auto
+      - NGINX_WORKER_CONNECTIONS=1024
+    volumes:
+      - frontend_logs:/var/log/nginx
+    networks:
+      - neutreinapad_network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:80/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    depends_on:
+      - backend
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.frontend.rule=Host(`neutreinapad.local`)"
+      - "traefik.http.services.frontend.loadbalancer.server.port=80"
+
+  # Redis para cache e rate limiting
+  redis:
+    image: redis:7-alpine
+    container_name: neutreinapad-redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis_data:/data
+    networks:
+      - neutreinapad_network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    labels:
+      - "traefik.enable=false"
+
+  # Nginx Reverse Proxy
+  nginx:
+    image: nginx:alpine
+    container_name: neutreinapad-nginx
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/conf.d:/etc/nginx/conf.d:ro
+      - ./nginx/ssl:/etc/nginx/ssl:ro
+      - nginx_logs:/var/log/nginx
+    networks:
+      - neutreinapad_network
+    depends_on:
+      - frontend
+      - backend
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:80/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    labels:
+      - "traefik.enable=false"
+
+  # Prometheus para métricas (opcional)
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: neutreinapad-prometheus
+    restart: unless-stopped
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/etc/prometheus/console_libraries'
+      - '--web.console.templates=/etc/prometheus/consoles'
+      - '--storage.tsdb.retention.time=200h'
+      - '--web.enable-lifecycle'
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    networks:
+      - neutreinapad_network
+    profiles:
+      - monitoring
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.prometheus.rule=Host(`prometheus.neutreinapad.local`)"
+
+  # Grafana para visualização (opcional)
+  grafana:
+    image: grafana/grafana:latest
+    container_name: neutreinapad-grafana
+    restart: unless-stopped
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD:-admin}
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+    networks:
+      - neutreinapad_network
+    profiles:
+      - monitoring
+    depends_on:
+      - prometheus
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.grafana.rule=Host(`grafana.neutreinapad.local`)"
+
+# Volumes persistentes
+volumes:
+  backend_data:
+    driver: local
+  backend_uploads:
+    driver: local
+  backend_logs:
+    driver: local
+  frontend_logs:
+    driver: local
+  redis_data:
+    driver: local
+  nginx_logs:
+    driver: local
+  prometheus_data:
+    driver: local
+  grafana_data:
+    driver: local
+
+# Rede interna
+networks:
+  neutreinapad_network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
+
